@@ -1,4 +1,4 @@
-const CACHE = "et-v68";
+const CACHE = "et-v70";
 const SHELL = [
   "./",
   "./index.html",
