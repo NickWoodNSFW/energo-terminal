@@ -43,7 +43,7 @@
     const s = size || 16;
     return '<svg class="ico" width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (ICONS[name] || "") + "</svg>";
   }
-  const BUILD = "et-v63";
+  const BUILD = "et-v68";
 
   const STATS = { ram_clarity: "Оперативка", start_initiative: "Старт", focus_hold: "Фокус", evening_resource: "Ресурс" };
   const DEBUFFS = { morning_scroll: "Утренний захват", unstructured_avoid: "Непереносимость пустого времени", news_reflex: "Новостной рефлекс", task_paralysis: "Паралич перед стартом" };
@@ -64,7 +64,9 @@
         recovery_min: 30, max_gap_h: 6,
         night_recharge: 3.0, micro_pause: 1.5, micro_pause_limit: 3, work_weight: 8,
         sleep_from: "23:00", sleep_to: "07:00", sleep_target: 7.5, sleep_drain_k: 0.5,
-        window_rate: 0.15, debt_floor: -20, session_soft_min: 30, session_mult: 1.5
+        window_rate: 0.15, debt_floor: -20, session_soft_min: 30, session_mult: 1.5,
+        baseline_rate: 0.35,
+        need_ceil_day: 0.05, need_drain_day: 0.06, need_floor: 0.65, need_drain_max: 1.6
       },
       checkpoints: [], checks: [], quests: [], captures: [], sessions: [], interruptions: [],
       sync: { clientId: "", token: "", lastSync: null, lastDevice: null, auto: true, lastError: null, mode: "gist", cmtSeen: -1, ghToken: "", gistId: "" },
@@ -392,8 +394,9 @@
     if (S.runtime.status === "cooling") return -Math.abs(Number(S.config.window_rate) || 0.15);
     const drainsOn = S.slots.some((s) => s.active && s.kind === "drain");
     if (night && isNight() && !drainsOn && !workActive()) return S.config.night_recharge;
-    const mult = drainMult() * formMult();
-    let r = 0;
+    const mult = drainMult() * formMult() * needDrain();
+    const base = S.config.baseline_rate == null ? 0.35 : Number(S.config.baseline_rate) || 0;
+    let r = -base * formMult();
     if (workActive()) r -= S.config.drain_coef * (Number(S.runtime.work.weight) || 0) * mult;
     for (const s of S.slots) {
       if (!s.active) continue;
@@ -408,9 +411,59 @@
   }
   function rateOf() { return rateMode(true); }
 
+  function needsOf() {
+    const r = S.runtime;
+    if (!r.needs || typeof r.needs !== "object") r.needs = { wash_at: null, face_am: "", face_pm: "", meal_at: null, satiety: 0 };
+    const n = r.needs;
+    if (n.wash_at === undefined) n.wash_at = null;
+    if (n.face_am === undefined) n.face_am = "";
+    if (n.face_pm === undefined) n.face_pm = "";
+    if (n.meal_at === undefined) n.meal_at = null;
+    if (n.satiety === undefined) n.satiety = 0;
+    return n;
+  }
+  function dayKey(ts) {
+    const d = ts == null ? new Date() : new Date(ts);
+    return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+  }
+  function washDays() {
+    const t = Date.parse(needsOf().wash_at);
+    if (!t) return null;
+    return Math.max(0, Math.floor((Date.now() - t) / 864e5));
+  }
+  function mealHours() {
+    const t = Date.parse(needsOf().meal_at);
+    if (!t) return null;
+    return Math.max(0, (Date.now() - t) / 36e5);
+  }
+  function mealPressure() {
+    const h = mealHours();
+    if (h == null) return 0;
+    return clamp((h - 5) / 8, 0, 1);
+  }
+  function needCeilMult() {
+    const perDay = Number(S.config.need_ceil_day == null ? 0.05 : S.config.need_ceil_day);
+    const low = Number(S.config.need_floor == null ? 0.65 : S.config.need_floor);
+    const d = washDays();
+    let m = 1 - perDay * (d == null ? 0 : Math.max(0, d - 1));
+    m -= 0.06 * mealPressure();
+    return clamp(m, low, 1);
+  }
+  function needDrain() {
+    const perDay = Number(S.config.need_drain_day == null ? 0.06 : S.config.need_drain_day);
+    const top = Number(S.config.need_drain_max == null ? 1.6 : S.config.need_drain_max);
+    const d = washDays();
+    const m = 1 + perDay * (d == null ? 0 : Math.max(0, d - 1)) + 0.1 * mealPressure();
+    return clamp(m, 1, top);
+  }
+
   function ceiling() {
     if (S.runtime.base == null) return 100;
-    return Math.max(S.runtime.base * sleepFactor(), S.runtime.battery || 0);
+    return Math.max(S.runtime.base * sleepFactor() * needCeilMult(), S.runtime.battery || 0);
+  }
+  function usualCeiling() {
+    if (S.runtime.base == null) return 100;
+    return S.runtime.base * sleepFactor();
   }
   function wakeMoment(ts) {
     const o = sleepRef();
@@ -890,18 +943,24 @@
     }
     const lv = levelOf(v), ceil = dayCeiling(), proj = projection(), ep = hoursToEvening();
     const f = sleepFactor();
-    const lockAt = Math.max(ceil, v);
+    const lockAt = Math.max(usualCeiling(), v);
+    const usual = usualCeiling();
+    const ghostOn = usual > v + 0.5;
     const cells = Array.from({ length: 10 }, (_, i) => {
       const cur = clamp((v - i * 10) / 10, 0, 1) * 100;
       const fut = clamp((proj - i * 10) / 10, 0, 1) * 100;
+      const gho = ghostOn ? clamp((usual - i * 10) / 10, 0, 1) * 100 : 0;
       const locked = i * 10 >= lockAt ? " is-locked" : "";
-      return '<span class="cell' + locked + '"><i class="wane" style="height:' + cur.toFixed(1) + '%"></i><i class="deep" style="height:' + fut.toFixed(1) + '%"></i></span>';
+      return '<span class="cell' + locked + '">' +
+        (gho > 1 ? '<i class="ghost" style="height:' + gho.toFixed(1) + '%"></i>' : "") +
+        '<i class="wane" style="height:' + cur.toFixed(1) + '%"></i><i class="deep" style="height:' + fut.toFixed(1) + '%"></i></span>';
     }).join("");
     return '<section class="card hero" style="--lvl:' + lv.c1 + ';--lvl-2:' + lv.c2 + '">' +
       '<div class="hero-top"><div>' +
         '<div class="label">заряд</div>' +
         '<div class="hero-num" id="heroVal">' + v.toFixed(2) + "<span>%</span></div>" +
-        '<div class="hero-sub" id="heroSpent">потрачено ' + Math.max(0, (S.runtime.base || 0) - v).toFixed(2) + " %</div>" +
+        '<div class="hero-sub" id="heroSpent">потрачено ' + Math.max(0, (S.runtime.base || 0) - v).toFixed(2) + " %" +
+        (ghostOn ? " · обычно " + usual.toFixed(1) + " %" : "") + "</div>" +
       "</div><div id=\"heroBadge\">" + statusBadge(v) + "</div></div>" +
       '<div class="battery">' +
         '<div class="bat-shell"><div class="bat-cells" id="batCells">' + cells + "</div></div>" +
@@ -910,6 +969,7 @@
       "</div>" +
       '<div class="bars-axis"><span>0 %</span><b style="left:' + clamp(v, 0, 100).toFixed(1) + '%">сейчас</b><span>100 %</span></div>' +
       '<div class="legend">' +
+        (ghostOn ? '<span><i class="lg lg--ghost"></i>обычно</span>' : "") +
         '<span><i class="lg lg--deep"></i>останется к вечеру</span>' +
         '<span><i class="lg lg--wane"></i>уйдёт</span>' +
         '<span><i class="lg lg--lock"></i>выше потолка</span>' +
@@ -921,8 +981,11 @@
       '<div class="sleepline"><span>Сон <b class="mono">' + fmtDur(lastNightHours()) + "</b> · потолок <b class=\"mono\">" +
         Math.round(f * 100) + "%</b> · расход <b class=\"mono\">×" + drainMult().toFixed(2) + "</b></span>" +
         '<button type="button" class="link" data-sheet="sleep">Изменить</button></div>' +
-      '<div class="morningrow"><button type="button" class="morningtag" data-sheet="morning">' + morningLabel() +
-        (morningPenalty() ? " −" + morningPenalty() + " %" : "") + "</button></div>" +
+      '<div class="morningrow"><button type="button" class="morningtag" data-sheet="morning">' +
+        '<span class="morningtag__txt">' + morningLabel() +
+        (morningPenalty() ? " −" + morningPenalty() + " %" : "") + "</span>" +
+        (needHint() ? '<span class="morningtag__hint">' + needHint() + "</span>" : "") +
+        icon("chevron", 14) + "</button></div>" +
     "</section>";
   }
 
@@ -1123,6 +1186,65 @@
     try { return localStorage.getItem("et_journal_open") === "1"; } catch (e) { return false; }
   }
 
+  function openSatietySheet() {
+    openModal({
+      title: "Еда",
+      html: "<p>Насколько насытились?</p>",
+      actions: [1, 2, 3, 4, 5].map((v) => ({
+        label: v + " / 5",
+        kind: v === 3 ? "primary" : "",
+        onClick: () => {
+          const n = needsOf();
+          n.meal_at = nowISO(); n.satiety = v;
+          save(); render();
+          const m = $("#modal");
+          if (m && m.classList.contains("is-open")) openMorningSheet(); else closeModal();
+          toast("Еда отмечена · " + v + "/5");
+        },
+      })).concat([{ label: "Отмена", onClick: closeModal }]),
+    });
+  }
+
+  function needTap(kind) {
+    const n = needsOf();
+    const tk = dayKey();
+    if (kind === "wash") n.wash_at = nowISO();
+    else if (kind === "face_am") n.face_am = tk;
+    else if (kind === "face_pm") n.face_pm = tk;
+    else if (kind === "meal") { openSatietySheet(); return; }
+    save(); render();
+    const m = $("#modal");
+    if (m && m.classList.contains("is-open")) openMorningSheet();
+    toast("Отмечено");
+  }
+
+  function needChips() {
+    const n = needsOf();
+    const d = washDays(), mh = mealHours(), tk = dayKey();
+    const am = n.face_am === tk, pm = n.face_pm === tk;
+    const chip = (cls, act, label, meta) =>
+      '<button type="button" class="chip need ' + cls + '" data-need="' + act + '"><span>' + label + "</span>" +
+      (meta ? '<span class="chip-meta">' + meta + "</span>" : "") + "</button>";
+    const washMeta = d == null ? "не отмечен" : d === 0 ? "сегодня" : d + " дн";
+    const mealMeta = mh == null ? "не отмечено" : mh < 1 ? "только что" : Math.round(mh) + " ч";
+    return chip(am ? "is-done" : "", "face_am", "умывание · утро", am ? "закрыто" : "до 11:00") +
+      chip(pm ? "is-done" : "", "face_pm", "умывание · вечер", pm ? "закрыто" : "до 23:00") +
+      chip(d == null || d > 1 ? "is-hot" : "", "wash", "душ", washMeta) +
+      chip(mh == null || mh > 5 ? "is-hot" : "", "meal", "еда", mealMeta + (n.satiety ? " · " + n.satiety + "/5" : ""));
+  }
+
+  function needHint() {
+    const d = washDays(), mh = mealHours();
+    const ws = d == null ? 0 : d / 3;
+    const ms = mh == null ? 0 : mh / 6;
+    if (ws > 0 || ms > 0) {
+      if (ws >= ms) return "душ " + (d === 0 ? "сегодня" : d + " дн");
+      return "еда " + (mh < 1 ? "только что" : Math.round(mh) + " ч");
+    }
+    const loss = Math.round((1 - needCeilMult()) * 100);
+    return loss > 0 ? "потолок −" + loss + " %" : "";
+  }
+
   function journalCard() {
     const r = S.runtime;
     const live = !!(r.focus_start || r.scout_end || r.window_end);
@@ -1169,14 +1291,25 @@
     const head = n > 0
       ? "Датчик дал " + n + " " + plural(n, ["метку", "метки", "меток"]) + " с " + fmtClock(wake) + " до " + upto + ". Это и есть уровень залипания."
       : "С " + fmtClock(wake) + " до " + upto + " меток нет: ПК был выключен или Ярлыки не сработали. Пока ничего не выбрано, утро считается чистым.";
+    const loss = Math.round((1 - needCeilMult()) * 100);
     openModal({
-      title: "Утро после подъёма",
-      html: '<p class="note">' + head + (morningManual() ? " Сейчас стоит ручная отметка — тап по выбранному варианту вернёт к расчёту по меткам." : "") + "</p>",
+      title: "Утро",
+      html: '<p class="note">' + head + (morningManual() ? " Сейчас стоит ручная отметка — тап по выбранному варианту вернёт к расчёту по меткам." : "") + "</p>" +
+        '<div class="sheet-h"><span class="label">нужды</span>' +
+          (loss > 0
+            ? '<span class="chip need-loss">потолок ' + Math.floor(usualCeiling() * needCeilMult()) + " из " + usualCeiling().toFixed(0) + "</span>"
+            : '<span class="chip">потолок в норме</span>') +
+        "</div>" +
+        '<div class="needgrid">' + needChips() + "</div>" +
+        '<p class="note" style="margin-top:var(--s3)">Душ возвращает потолок сразу, еда — на несколько часов. Пустая отметка ничего не отнимает: считается только то, что вы отметили.</p>',
       actions: [
         { label: "Чисто" + (lv === 0 ? " ✓" : ""), onClick: () => setMorning(0) },
         { label: "До 15 мин" + (lv === 1 ? " ✓" : ""), onClick: () => setMorning(1) },
         { label: "Больше" + (lv === 2 ? " ✓" : ""), onClick: () => setMorning(2) }
-      ]
+      ],
+      after: (box) => {
+        box.querySelectorAll("[data-need]").forEach((b) => { b.onclick = () => needTap(b.dataset.need); });
+      }
     });
   }
 
@@ -1992,7 +2125,9 @@
     val.innerHTML = v.toFixed(2) + "<span>%</span>";
     const sp = $("#heroSpent");
     const spent = Math.max(0, (S.runtime.base || 0) - v);
-    if (sp) sp.textContent = "потрачено " + spent.toFixed(2) + " %";
+    const usual = usualCeiling();
+    const ghostOn = usual > v + 0.5;
+    if (sp) sp.textContent = "потрачено " + spent.toFixed(2) + " %" + (ghostOn ? " · обычно " + usual.toFixed(1) + " %" : "");
     const spentInt = Math.floor(spent);
     if (lastSpentInt != null && spentInt > lastSpentInt) spendChip(spentInt - lastSpentInt);
     lastSpentInt = spentInt;
@@ -2002,9 +2137,13 @@
     const cells = $("#batCells");
     if (cells && cells.children.length === 10) {
       for (let i = 0; i < 10; i++) {
+        const cell = cells.children[i];
         const cur = clamp((v - i * 10) / 10, 0, 1) * 100;
         const fut = clamp((proj - i * 10) / 10, 0, 1) * 100;
-        const wane = cells.children[i].children[0], deep = cells.children[i].children[1];
+        const gho = ghostOn ? clamp((usual - i * 10) / 10, 0, 1) * 100 : 0;
+        const gh = cell.querySelector("i.ghost");
+        const wane = cell.querySelector("i.wane"), deep = cell.querySelector("i.deep");
+        if (gh) gh.style.height = gho.toFixed(1) + "%";
         if (wane) wane.style.height = cur.toFixed(1) + "%";
         if (deep) deep.style.height = fut.toFixed(1) + "%";
       }
@@ -3208,6 +3347,7 @@
       html:
         "<p><b>База</b> — из чекпоинта: 70% средних статов плюс 30% от отсутствия дебаффов. У стартового профиля это 22%.</p>" +
         "<p><b>Заряд</b> идёт в реальном времени: потребитель забирает 0.06 × вес в час, стабилизатор возвращает 0.05 × вес. Считается даже при закрытом приложении.</p>" +
+        "<p><b>Базовый расход</b> — " + (S.config.baseline_rate == null ? 0.35 : S.config.baseline_rate) + " %/час идёт всегда, даже когда все потребители выключены: день сам по себе стоит ресурса. Форма дня умножает в том числе его, поэтому выспанное утро дешевле вечера после долгого дня.</p>" +
         "<p><b>Вход</b> — включение потребителя в режиме «захват» стоит " + S.config.entry_cost + " % сразу и на " + S.config.residue_min + " минут останавливает восстановление. Слот в режиме «фон» входа не платит, только объём. Повторное включение раньше чем через " + S.config.merge_gap_min + " минут склеивается.</p>" +
         "<p><b>Восстановление</b> — после выключения потребителя внимание возвращается не сразу: " + S.config.recovery_min + " минут стабилизаторы не считаются, потому что фокус ещё не вернулся. Пока идёт это окно, на карточке заряда горит «восстановление».</p>" +
         "<p><b>Долгие сессии</b> — после " + S.config.session_soft_min + " минут непрерывного потребления минута дороже в " + S.config.session_mult + " раза: приложение предложит проверить, всё ли ещё смотрите.</p>" +
@@ -3270,6 +3410,7 @@
       };
     });
     $$("[data-edit]").forEach((b) => { b.onclick = () => editSlot(b.dataset.edit); });
+    $$("[data-need]").forEach((b) => { b.onclick = () => needTap(b.dataset.need); });
     $$("[data-journal]").forEach((b) => {
       b.onclick = () => {
         try { localStorage.setItem("et_journal_open", journalOpen() ? "0" : "1"); } catch (e) {}
