@@ -43,7 +43,7 @@
     const s = size || 16;
     return '<svg class="ico" width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (ICONS[name] || "") + "</svg>";
   }
-  const BUILD = "et-v70";
+  const BUILD = "et-v71";
 
   const STATS = { ram_clarity: "Оперативка", start_initiative: "Старт", focus_hold: "Фокус", evening_resource: "Ресурс" };
   const DEBUFFS = { morning_scroll: "Утренний захват", unstructured_avoid: "Непереносимость пустого времени", news_reflex: "Новостной рефлекс", task_paralysis: "Паралич перед стартом" };
@@ -579,6 +579,7 @@
     S.runtime.battery_at = nowISO();
     pushSample(v);
     digestValue21();
+    digestDaySlices();
     save();
   }
 
@@ -604,6 +605,7 @@
     if (!Array.isArray(rec.m) || rec.m.length !== 24) rec.m = new Array(24).fill(0);
     if (typeof rec.f !== "number") rec.f = 0;
     if (typeof rec.w !== "number") rec.w = 0;
+    if (!Array.isArray(rec.b) || rec.b.length !== 24) rec.b = new Array(24).fill(null);
     if (rec.v21 === undefined) rec.v21 = null;
     return rec;
   }
@@ -641,6 +643,27 @@
     if (v == null) return false;
     rec.v21 = round1(v);
     return true;
+  }
+
+  // Часовые срезы заряда за сегодня: заполняются сами, без кнопок.
+  // Модель линейна, поэтому уже прошедшие часы досчитываются назад от опоры.
+  function digestDaySlices() {
+    if (S.runtime.base == null) return false;
+    const now = Date.now();
+    const d0 = new Date(now);
+    d0.setHours(0, 0, 0, 0);
+    const rec = dayRec(d0.getTime());
+    const lastH = new Date(now).getHours();
+    let changed = false;
+    for (let h = 0; h <= lastH; h++) {
+      if (rec.b[h] != null) continue;
+      const ts = Math.min(d0.getTime() + h * 36e5 + 9e5, now);
+      const v = valueAt(ts);
+      if (v == null) continue;
+      rec.b[h] = round1(v);
+      changed = true;
+    }
+    return changed;
   }
 
   // ─────────────────── профиль по часам и факты-предупреждения ───────────────────
@@ -1722,6 +1745,55 @@
       '<path d="' + d + '" fill="none" stroke="var(--lime)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/></svg>';
   }
 
+  function chargeSeries(days) {
+    const all = S.runtime.days || {};
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const out = [];
+    for (let i = days - 1; i >= 0; i--) {
+      const t = today.getTime() - i * 864e5, d = new Date(t);
+      const rec = all[localDayKey(t)] || {};
+      const bs = (Array.isArray(rec.b) ? rec.b : []).filter((x) => x != null && !isNaN(x)).map(Number);
+      out.push({
+        label: String(d.getDate()).padStart(2, "0") + "." + String(d.getMonth() + 1).padStart(2, "0"),
+        mn: bs.length ? Math.min.apply(null, bs) : null,
+        mx: bs.length ? Math.max.apply(null, bs) : null,
+        obs: bs.length,
+        low: bs.filter((x) => x < 30).length
+      });
+    }
+    return out;
+  }
+
+  function chargeCard(rows) {
+    const seen = rows.filter((r) => r.obs > 0);
+    if (!seen.length) return "";
+    const low = seen.reduce((a, r) => a + r.low, 0);
+    const mins = seen.map((r) => r.mn);
+    const worst = seen.slice().sort((a, b) => a.mn - b.mn)[0];
+    let spark = "";
+    if (mins.length > 1) {
+      const W = 300, H = 48, pad = 5;
+      const lo = Math.min.apply(null, mins) - 2, hi = Math.max.apply(null, mins) + 2;
+      const step = W / (mins.length - 1);
+      const d = mins.map((v, i) => (i ? "L" : "M") + (pad + (W - pad * 2) * (i / (mins.length - 1))).toFixed(1) +
+        " " + (H - pad - (H - pad * 2) * ((v - lo) / Math.max(0.1, hi - lo))).toFixed(1)).join(" ");
+      spark = '<div class="spark" style="margin-top:var(--s3)"><svg viewBox="0 0 ' + W + " " + H +
+        '" preserveAspectRatio="none" aria-hidden="true"><path d="' + d + '" fill="none" stroke="var(--lime)"' +
+        ' stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/></svg></div>';
+    }
+    return '<section class="card"><div class="between"><div class="label">заряд</div>' +
+      '<span class="chip">' + seen.length + " " + plural(seen.length, ["день", "дня", "дней"]) + "</span></div>" +
+      '<h2 style="margin:var(--s2) 0 var(--s3)">Сколько оставалось</h2>' +
+      '<p class="note">Пишется само: приложение сохраняет часовые срезы, без режимов и кнопок. Это модель заряда, а не секундомер.</p>' +
+      spark +
+      '<div class="stat" style="margin-top:var(--s3)">' +
+        seen.map((r) => barRow(r.label, r.mn, 100, r.mn < 30 ? "warm" : "")).join("") + "</div>" +
+      '<p class="note" style="margin-top:var(--s3)">Ниже 30 % — ' + low + " " +
+        plural(low, ["час", "часа", "часов"]) + " за " + seen.length + " " + plural(seen.length, ["день", "дня", "дней"]) +
+        (worst && worst.mn < 30 ? ". Самый низкий день — " + worst.label + ", " + worst.mn + " %." : ".") + "</p></section>";
+  }
+
   function renderStats() {
     const rows = statsWindow(STATS_DAYS);
     const tot = rows.reduce((a, r) => {
@@ -1735,7 +1807,11 @@
       '<h2 style="margin:var(--s2) 0 var(--s3)">Что было на самом деле</h2>' +
       '<p class="note">Считается по журналу, а не по памяти. Пустой день — это отсутствие записей, а не ноль.</p></section>';
 
+    const charge = chargeCard(chargeSeries(STATS_DAYS));
+    h += charge;
+
     if (!tot.intr && !tot.focusN && !tot.workN && !tot.marks && !tot.window && !tot.scout) {
+      if (charge) return h;
       return h + '<section class="card"><div class="label">пока пусто</div>' +
         '<p class="note" style="margin-top:var(--s2)">Статистика появится, когда в журнале будут переключения, сессии фокуса или метки с датчика.</p></section>';
     }
